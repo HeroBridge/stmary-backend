@@ -8,6 +8,28 @@ import { completeMilestone } from '../services/milestones.js';
 const router = Router();
 router.use(authRequired);
 
+// ---------------------------------------------------------------------------
+// PostGIS safety.
+// The live database (Render free tier) does NOT have the PostGIS extension.
+// Any query that calls ST_X / ST_Distance / ST_SetSRID would throw and take
+// the whole route down. We probe once, cache the result, and degrade every
+// location feature gracefully: if PostGIS is absent, resources still list,
+// open, and share -- they just don't carry map coordinates.
+// ---------------------------------------------------------------------------
+let _postgis = null;
+async function hasPostgis() {
+  if (_postgis !== null) return _postgis;
+  try {
+    const { rows } = await query(
+      `SELECT 1 FROM pg_extension WHERE extname = 'postgis'`
+    );
+    _postgis = rows.length > 0;
+  } catch {
+    _postgis = false;
+  }
+  return _postgis;
+}
+
 // Helper: entitlement check that treats public resources as accessible.
 async function resourceAccess(userId, resourceId) {
   if (await canAccess(userId, 'resource', resourceId)) return true;
@@ -15,18 +37,72 @@ async function resourceAccess(userId, resourceId) {
   return pub.rowCount > 0;
 }
 
+// ============ Folders ============
+// Resources organized into folders for the app's Resources screen:
+// one "Parish" folder (resources with no group_id) plus one folder per
+// ministry group the resources belong to. PostGIS-free -- safe on the live DB.
+router.get('/folders', async (req, res) => {
+  const allowed = await accessibleIds(req.user.sub, req.user.org_id, 'resource');
+  if (allowed.length === 0) return res.json([]);
+
+  const { rows } = await query(
+    `SELECT r.id, r.title, r.description, r.category, r.tags, r.resource_type,
+            r.thumbnail_url, r.content_url, r.duration_minutes, r.is_featured,
+            r.group_id, g.name AS group_name
+     FROM resources r
+     LEFT JOIN groups g ON g.id = r.group_id
+     WHERE r.id = ANY($1)
+     ORDER BY r.is_featured DESC, r.created_at DESC`,
+    [allowed]
+  );
+
+  // Group into folders in JS so we don't depend on any DB extension.
+  const folders = new Map();
+  const PARISH_KEY = '__parish__';
+  for (const r of rows) {
+    const key = r.group_id || PARISH_KEY;
+    if (!folders.has(key)) {
+      folders.set(key, {
+        id: r.group_id || null,
+        name: r.group_id ? (r.group_name || 'Ministry') : 'Parish',
+        is_parish: !r.group_id,
+        count: 0,
+        resources: [],
+      });
+    }
+    const f = folders.get(key);
+    f.count += 1;
+    f.resources.push({
+      id: r.id, title: r.title, description: r.description, category: r.category,
+      tags: r.tags, resource_type: r.resource_type, thumbnail_url: r.thumbnail_url,
+      content_url: r.content_url, duration_minutes: r.duration_minutes,
+      is_featured: r.is_featured,
+    });
+  }
+
+  // Parish folder first, then ministries alphabetically.
+  const out = [...folders.values()].sort((a, b) => {
+    if (a.is_parish) return -1;
+    if (b.is_parish) return 1;
+    return a.name.localeCompare(b.name);
+  });
+  res.json(out);
+});
+
 // ============ Library listing / search ============
 // All filters compose, always inside the user's entitlements:
 //   ?q=            full-text search (title, description, page body)
 //   ?tag=          filter by tag
 //   ?type=         video|audio|document|form|course|page|...
 //   ?featured=true featured shelf, in curated order
-//   ?on_map=true   GIS layer
-//   ?lat&lng&radius_m  nearby, nearest first
+//   ?on_map=true   GIS layer (only when PostGIS is present)
+//   ?lat&lng&radius_m  nearby, nearest first (only when PostGIS is present)
 router.get('/', async (req, res) => {
   const { q, tag, type, featured, on_map, lat, lng, radius_m } = req.query;
   const allowed = await accessibleIds(req.user.sub, req.user.org_id, 'resource');
   if (allowed.length === 0) return res.json([]);
+
+  const gis = await hasPostgis();
 
   const params = [allowed];
   let where = `WHERE r.id = ANY($1)`;
@@ -38,7 +114,9 @@ router.get('/', async (req, res) => {
   if (type) { params.push(type); where += ` AND r.resource_type = $${params.length}`; }
   if (tag) { params.push(tag); where += ` AND $${params.length} = ANY(r.tags)`; }
   if (featured === 'true') where += ` AND r.is_featured = true`;
-  if (on_map === 'true') where += ` AND r.show_on_map = true AND r.location IS NOT NULL`;
+
+  // Location filters only apply when PostGIS is available.
+  if (gis && on_map === 'true') where += ` AND r.show_on_map = true AND r.location IS NOT NULL`;
 
   if (q) {
     params.push(q);
@@ -46,19 +124,26 @@ router.get('/', async (req, res) => {
                @@ websearch_to_tsquery('english', $${params.length})`;
   }
 
-  if (lat && lng) {
-    params.push(lng, lat);
-    const pt = `ST_SetSRID(ST_MakePoint($${params.length - 1}, $${params.length}), 4326)::geography`;
-    distanceSelect = `, ST_Distance(r.location, ${pt}) AS distance_m`;
-    if (radius_m) { params.push(radius_m); where += ` AND ST_DWithin(r.location, ${pt}, $${params.length})`; }
-    orderBy = `ORDER BY distance_m ASC`;
+  let locSelect = '';
+  if (gis) {
+    locSelect = `, ST_X(r.location::geometry) AS lng, ST_Y(r.location::geometry) AS lat`;
+    if (lat && lng) {
+      params.push(lng, lat);
+      const pt = `ST_SetSRID(ST_MakePoint($${params.length - 1}, $${params.length}), 4326)::geography`;
+      distanceSelect = `, ST_Distance(r.location, ${pt}) AS distance_m`;
+      if (radius_m) { params.push(radius_m); where += ` AND ST_DWithin(r.location, ${pt}, $${params.length})`; }
+      orderBy = `ORDER BY distance_m ASC`;
+    }
+  } else {
+    // No PostGIS: expose NULL coordinates so the client shape is unchanged.
+    locSelect = `, NULL::float AS lng, NULL::float AS lat`;
   }
 
   const { rows } = await query(
     `SELECT r.id, r.title, r.description, r.category, r.tags, r.resource_type,
             r.thumbnail_url, r.duration_minutes, r.is_featured, r.address,
-            r.show_on_map, r.is_authenticated,
-            ST_X(r.location::geometry) AS lng, ST_Y(r.location::geometry) AS lat
+            r.show_on_map, r.is_authenticated
+            ${locSelect}
             ${distanceSelect}
      FROM resources r ${where} ${orderBy} LIMIT 200`,
     params
@@ -84,11 +169,16 @@ router.get('/:id', async (req, res) => {
   if (!(await resourceAccess(req.user.sub, req.params.id)))
     return res.status(403).json({ error: 'no access' });
 
+  const gis = await hasPostgis();
+  const locSelect = gis
+    ? `, ST_X(r.location::geometry) AS lng, ST_Y(r.location::geometry) AS lat`
+    : `, NULL::float AS lng, NULL::float AS lat`;
+
   const { rows } = await query(
     `SELECT r.id, r.title, r.description, r.body_md, r.category, r.tags,
             r.resource_type, r.content_url, r.thumbnail_url, r.duration_minutes,
-            r.is_authenticated, r.is_featured, r.address,
-            ST_X(r.location::geometry) AS lng, ST_Y(r.location::geometry) AS lat
+            r.is_authenticated, r.is_featured, r.address
+            ${locSelect}
      FROM resources r WHERE r.id=$1`, [req.params.id]);
   const resource = rows[0];
   if (!resource) return res.status(404).json({ error: 'not found' });
@@ -209,7 +299,10 @@ router.post('/', requireRole('admin', 'mentor'), async (req, res) => {
           thumbnail_url, duration_minutes, is_authenticated, is_featured, featured_rank,
           show_on_map, visibility, group_id, lat, lng, address } = req.body || {};
   if (!title) return res.status(400).json({ error: 'title required' });
-  const hasLoc = lat != null && lng != null;
+
+  const gis = await hasPostgis();
+  const hasLoc = gis && lat != null && lng != null;
+
   const params = [
     req.user.org_id, title, description || null, body_md || null, category || null,
     tags || [], resource_type || 'link', content_url || null, thumbnail_url || null,
@@ -233,7 +326,7 @@ router.post('/', requireRole('admin', 'mentor'), async (req, res) => {
 router.patch('/:id', requireRole('admin', 'mentor'), async (req, res) => {
   const allowed = ['title','description','body_md','category','tags','resource_type','content_url',
     'thumbnail_url','duration_minutes','is_authenticated','is_featured','featured_rank',
-    'show_on_map','visibility'];
+    'show_on_map','visibility','group_id'];
   const sets = []; const params = [req.params.id, req.user.org_id];
   for (const k of allowed) {
     if (k in (req.body || {})) { params.push(req.body[k]); sets.push(`${k}=$${params.length}`); }
